@@ -58,3 +58,20 @@ onnxruntime_sdk/
 # Video Examples
 *.mp4
 *.webm
+
+# Operational data — never commit
+*.jsonl
+server/database/
+server/reports/
+scratch/
+test_*.pdf
+*.bak
+
+# Build artifacts
+build/
+encryption/build/
+*.egg-info/
+runs/
+events.out.tfevents.*
+CMakeCache.txt
+CMakeFiles/
