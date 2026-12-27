@@ -6,7 +6,6 @@
 #include <sstream>
 #include <stdexcept>
 #include <algorithm>
-#include <random>
 #include "aes.h"
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -113,7 +112,6 @@ private:
 public:
     GCM();
     ~GCM();
-    void setKey();
     void setKey(const std::vector<unsigned char>& key);
     
     // Wrapped for Python: Returns a pair of (ciphertext, tag)
@@ -160,18 +158,12 @@ public:
                  const unsigned char* tag, const size_t taglen,
                  unsigned char* plaintext);
 
-    static std::vector<uint8_t> generate_key();
 };
 
 GCM::GCM() : aes(nullptr) {}
 
 GCM::~GCM() {
     if (aes) delete aes;
-}
-
-void GCM::setKey() {
-    if (aes) delete aes;
-    aes = new AES(generate_key());
 }
 
 void GCM::setKey(const std::vector<unsigned char>& key) {
@@ -333,24 +325,11 @@ void GCM::decrypt(const unsigned char* iv, const size_t ivlen,
     gctr(J0_inc, ciphertext, clen, plaintext);
 }
 
-std::vector<uint8_t> GCM::generate_key() {
-    std::vector<uint8_t> key(32);
-    std::random_device rd;
-    std::mt19937 gen(rd());
-    std::uniform_int_distribution<> dis(0, 255);
-    for (int i = 0; i < 32; i++) {
-        key[i] = dis(gen);
-    }
-    return key;
-}
-
 PYBIND11_MODULE(gcm, m) {
     m.doc() = "GCM AES-256 Encryption Module";
     py::class_<GCM>(m, "GCM")
         .def(py::init<>())
-        .def("setKey", static_cast<void (GCM::*)()>(&GCM::setKey))
         .def("setKey", static_cast<void (GCM::*)(const std::vector<uint8_t>&)>(&GCM::setKey), "key"_a)
         .def("encrypt", &GCM::encrypt_py, "iv"_a, "plaintext"_a, "aad"_a)
-        .def("decrypt", &GCM::decrypt_py, "iv"_a, "ciphertext"_a, "aad"_a, "tag"_a)
-        .def_static("generate_key", &GCM::generate_key);
+        .def("decrypt", &GCM::decrypt_py, "iv"_a, "ciphertext"_a, "aad"_a, "tag"_a);
 }

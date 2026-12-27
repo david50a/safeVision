@@ -297,13 +297,6 @@ def api_internal_stream():
     except Exception:
         return "Error", 500
 
-@app.route("/api/debug/frames")
-def api_debug_frames():
-    return jsonify({
-        "camera_ids": list(LATEST_FRAMES.keys()),
-        "frame_count": {cid: len(payload) for cid, payload in LATEST_FRAMES.items()}
-    })
-
 # Alerts  
 
 @app.route("/api/alerts")
@@ -1161,8 +1154,9 @@ if __name__ == "__main__":
     print("   https://localhost:5000                     ")
     print("==============================================")
     app.run(
-        host="0.0.0.0",
-        port=5000,
+        host=os.getenv("SAFEVISION_HOST", "127.0.0.1"),
+        port=int(os.getenv("SAFEVISION_PORT", "5000")),
         ssl_context=(CERT_FILE, KEY_FILE),
-        debug=True,
+        debug=os.getenv("SAFEVISION_DEBUG", "") == "1"
+              and os.getenv("SAFEVISION_HOST", "127.0.0.1") in ("127.0.0.1", "localhost"),
     )
