@@ -122,10 +122,15 @@ class RBACManager:
         self.audit.log('ROLE_CHANGED', actor,f"'{username}' role changed {old_role} -> {role}", success=True)
         print(f'{G} Role changed:{RESET} {username} from {old_role} to {role}')
 
+    # Fixed dummy hash (salt+key, all zero bytes) so unknown usernames pay
+    # the same PBKDF2 cost as a wrong password (enumeration timing oracle).
+    _DUMMY_HASH = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+
     def authenticate(self,username:str,password:str)->Optional[str]:
         db=self._load()
         record=db.get(username)
         if not record:
+            self.auth.verify_password(password, self._DUMMY_HASH)
             self.audit.log('AUTH_FAILED',username,'Unknown username',success=False)
             return None
         if not self.auth.verify_password(password,record['password']):
