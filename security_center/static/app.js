@@ -1597,7 +1597,7 @@ Object.assign(App, (() => {
 
         try {
             // 1. Fetch the decryption key
-            const keyData = await window._svApi("/api/stream/key");
+            const keyData = await window._svApi(`/api/stream/key?camera_id=${encodeURIComponent(cameraId)}`);
             if (!keyData || !keyData.key) {
                 throw new Error(keyData ? keyData.error : "Missing key data");
             }
@@ -1648,7 +1648,8 @@ Object.assign(App, (() => {
 
                     // Decrypt using Web Crypto API
                     const decrypted = await crypto.subtle.decrypt(
-                        { name: "AES-GCM", iv: nonce },
+                        { name: "AES-GCM", iv: nonce,
+                          additionalData: new TextEncoder().encode(cameraId) },
                         streamCryptoKey,
                         ciphertext
                     );

@@ -1,4 +1,5 @@
 import hashlib
+import hmac as _hmac
 import secrets
 import socket
 import gcm
@@ -27,12 +28,24 @@ class DiffieHellmanKeyExchange:
         return self.public_key.to_bytes(256,'big')
 
     def compute_shared_secret(self, peer_public_key:bytes)->bytes:
-        peer_public_key=int.from_bytes(peer_public_key,'big')
-        if peer_public_key<2 or peer_public_key>=self.P:
+        if len(peer_public_key)!=256:
+            raise ValueError("Invalid peer public key length")
+        peer_int=int.from_bytes(peer_public_key,'big')
+        # Reject 0, 1, P-1 and anything outside [2, P-2]
+        if peer_int<2 or peer_int>self.P-2:
             raise ValueError("Invalid peer public key")
-        shared_secret=pow(peer_public_key,self.private_key,self.P)
+        shared_secret=pow(peer_int,self.private_key,self.P)
+        if shared_secret in (0,1,self.P-1):
+            raise ValueError("Invalid shared secret")
         shared_secret_bytes=shared_secret.to_bytes(256,byteorder='big')
-        self.shared_secret=hashlib.sha256(shared_secret_bytes).digest()
+        # HKDF-SHA256 over the handshake transcript (both public keys, sorted
+        # so both sides derive identically regardless of role).
+        pubs=sorted([self.get_public_key(), peer_public_key])
+        transcript=b"safevision-dh-v2|"+pubs[0]+b"|"+pubs[1]
+        prk=_hmac.new(hashlib.sha256(transcript).digest(),
+                      shared_secret_bytes, hashlib.sha256).digest()
+        self.shared_secret=_hmac.new(
+            prk, b"safevision-session-key-v2\x01", hashlib.sha256).digest()
         return self.shared_secret
     def get_shared_secret(self)->bytes:
         if self.shared_secret is None:

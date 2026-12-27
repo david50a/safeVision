@@ -100,6 +100,41 @@ sock = Sock(app)
 # Live Streaming Globals
 LATEST_FRAMES = {}  # { camera_id: encrypted_payload }
 
+# Replay protection for internal stream packets: freshness window + nonce cache
+_STREAM_MAX_AGE = 30          # seconds
+_seen_stream_nonces: dict[str, float] = {}
+_seen_lock = threading.Lock()
+
+def _accept_stream_packet(sig: bytes, header_bytes: bytes, payload: bytes):
+    """Verify HMAC + freshness + nonce uniqueness. Returns camera_id or None."""
+    if cfg is None:
+        return None
+    expected = hmac.new(cfg.INTERNAL_STREAM_SECRET.encode(),
+                        header_bytes + b'\n' + payload,
+                        hashlib.sha256).hexdigest().encode('utf-8')
+    if not hmac.compare_digest(sig, expected):
+        return None
+    try:
+        header = json.loads(header_bytes.decode('utf-8'))
+    except Exception:
+        return None
+    ts = header.get("timestamp")
+    nonce = header.get("nonce")
+    cam_id = header.get("camera_id")
+    if not cam_id or not isinstance(ts, (int, float)) or not nonce:
+        return None
+    now = time.time()
+    if abs(now - ts) > _STREAM_MAX_AGE:
+        return None
+    key = f"{cam_id}|{nonce}"
+    with _seen_lock:
+        for k in [k for k, exp in _seen_stream_nonces.items() if exp < now]:
+            _seen_stream_nonces.pop(k, None)
+        if key in _seen_stream_nonces:
+            return None
+        _seen_stream_nonces[key] = now + 2 * _STREAM_MAX_AGE
+    return cam_id
+
 def udp_receiver():
     """Background thread to receive encrypted video frames from the ML Server."""
     try:
@@ -111,19 +146,9 @@ def udp_receiver():
             # data = sig + \n + header + \n + payload
             parts = data.split(b'\n', 2)
             if len(parts) == 3:
-                try:
-                    sig = parts[0]
-                    payload_to_verify = parts[1] + b'\n' + parts[2]
-                    expected = hmac.new(cfg.INTERNAL_STREAM_SECRET.encode(), payload_to_verify, hashlib.sha256).hexdigest().encode('utf-8')
-                    if not hmac.compare_digest(sig, expected):
-                        continue
-                        
-                    header = json.loads(parts[1].decode('utf-8'))
-                    cam_id = header.get("camera_id")
-                    if cam_id:
-                        LATEST_FRAMES[cam_id] = parts[2]
-                except Exception:
-                    pass
+                cam_id = _accept_stream_packet(parts[0], parts[1], parts[2])
+                if cam_id:
+                    LATEST_FRAMES[cam_id] = parts[2]
     except Exception as e:
         logging.getLogger(__name__).error(f"UDP receiver failed: {e}")
 
@@ -238,10 +263,13 @@ def api_login():
 @app.route("/api/stream/key")
 @login_required
 def api_stream_key():
+    camera_id = request.args.get("camera_id", "")
+    if not camera_id:
+        return jsonify(error="camera_id required"), 400
     try:
         if live_stream_key is None:
             raise ImportError("live_stream_key module is None")
-        key = live_stream_key.get_base64_key()
+        key = live_stream_key.get_base64_camera_key(camera_id)
         return _signed_json({"key": key})
     except Exception as e:
         return jsonify(error=f"Key generation failed: {str(e)}"), 500
@@ -283,17 +311,12 @@ def api_internal_stream():
         data = request.get_data()
         parts = data.split(b'\n', 2)
         if len(parts) == 3:
-            sig = parts[0]
-            payload_to_verify = parts[1] + b'\n' + parts[2]
-            expected = hmac.new(cfg.INTERNAL_STREAM_SECRET.encode(), payload_to_verify, hashlib.sha256).hexdigest().encode('utf-8')
-            if not hmac.compare_digest(sig, expected):
-                return "Unauthorized", 401
-                
-            header = json.loads(parts[1].decode('utf-8'))
-            cam_id = header.get("camera_id")
+            cam_id = _accept_stream_packet(parts[0], parts[1], parts[2])
             if cam_id:
                 LATEST_FRAMES[cam_id] = parts[2]
-        return "OK", 200
+                return "OK", 200
+            return "Unauthorized", 401
+        return "Bad Request", 400
     except Exception:
         return "Error", 500
 

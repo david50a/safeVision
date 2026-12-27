@@ -12,6 +12,7 @@ import http.client
 import ssl
 import hmac
 import hashlib
+import secrets
 import alarm_config
 
 # Load user's custom AES-GCM256 module
@@ -28,18 +29,14 @@ except ImportError:
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     gcm = None
 
-from live_stream_key import get_stream_key
+from live_stream_key import get_camera_key
 
 class StreamBroadcaster:
     def __init__(self, port=5555):
         self.port = port
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.key = get_stream_key()
-        if gcm:
-            self.cipher = gcm.GCM()
-            self.cipher.setKey(list(self.key))
-        else:
-            self.cipher = AESGCM(self.key)
+        self._ciphers = {}
+        self._ciphers_lock = threading.Lock()
         logging.info(f"StreamBroadcaster initialized on UDP port {self.port}")
         
         # HTTP Fallback Configuration
@@ -51,6 +48,19 @@ class StreamBroadcaster:
         self.fallback_queue = Queue(maxsize=10)
         self.fallback_worker = threading.Thread(target=self._fallback_worker_loop, daemon=True)
         self.fallback_worker.start()
+
+    def _cipher_for(self, camera_id: str):
+        with self._ciphers_lock:
+            cipher = self._ciphers.get(camera_id)
+            if cipher is None:
+                key = get_camera_key(camera_id)
+                if gcm:
+                    cipher = gcm.GCM()
+                    cipher.setKey(list(key))
+                else:
+                    cipher = AESGCM(key)
+                self._ciphers[camera_id] = cipher
+            return cipher
 
     def _send_http_fallback(self, message):
         with self._conn_lock:
@@ -92,22 +102,25 @@ class StreamBroadcaster:
             if not ret:
                 return
 
-            # AES-GCM Encryption
+            # AES-GCM Encryption (per-camera derived key, camera_id as AAD)
             nonce = os.urandom(12)
-            
+            cipher = self._cipher_for(camera_id)
+            aad = camera_id.encode("utf-8")
+
             if gcm:
                 # Custom module returns (ciphertext, tag)
-                ciphertext, tag = self.cipher.encrypt(nonce, buffer.tobytes(), b"")
+                ciphertext, tag = cipher.encrypt(nonce, buffer.tobytes(), aad)
                 encrypted_payload = nonce + ciphertext + tag
             else:
                 # cryptography returns ciphertext + tag
-                ciphertext_with_tag = self.cipher.encrypt(nonce, buffer.tobytes(), None)
+                ciphertext_with_tag = cipher.encrypt(nonce, buffer.tobytes(), aad)
                 encrypted_payload = nonce + ciphertext_with_tag
             
             # Create message: JSON Header + \n + Encrypted Payload
             header = json.dumps({
                 "camera_id": camera_id,
-                "timestamp": time.time()
+                "timestamp": time.time(),
+                "nonce": secrets.token_hex(16)
             }).encode('utf-8')
             payload = header + b'\n' + encrypted_payload
             

@@ -226,14 +226,12 @@ secrets.save(_password)
 # We use a static salt to separate the context from other uses of the master key
 hmac_salt = b"safevision_audit_log_hmac_salt"
 derived_hmac_key = hashlib.pbkdf2_hmac(
-    'sha256', 
-    _password.encode('utf-8'), 
-    hmac_salt, 
-    100000 # Number of iterations
-)
+    'sha256', _password.encode('utf-8'), hmac_salt, 600_000)
+legacy_hmac_key = hashlib.pbkdf2_hmac(
+    'sha256', _password.encode('utf-8'), hmac_salt, 100_000)
 
-# Set HMAC key for audit log integrity
-audit_log.set_hmac_key(derived_hmac_key)
+# Set HMAC key for audit log integrity (legacy key verifies old entries)
+audit_log.set_hmac_key(derived_hmac_key, legacy_keys=[legacy_hmac_key])
 audit_log.log('HMAC_KEY_SET', 'system', 'Audit log HMAC signing enabled with derived key.')
 
 encryptor = FileEncryptor()
