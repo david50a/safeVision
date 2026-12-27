@@ -181,13 +181,15 @@ class AuditLogger:
     def __init__(self, log_path: str, hmac_key: Optional[bytes] = None):
         self.log_path = log_path
         self._hmac_key = hmac_key
+        self._legacy_hmac_keys: list[bytes] = []
         self._prev_hash = self._last_hash()
         self._lock = threading.Lock()
         self._seq = self._last_seq()
 
-    def set_hmac_key(self, key: bytes):
+    def set_hmac_key(self, key: bytes, legacy_keys: Optional[list] = None):
         with self._lock:
             self._hmac_key = key
+            self._legacy_hmac_keys = list(legacy_keys or [])
 
     def log(self, event: str, actor: str, detail: str, success: bool = True, extra: Optional[dict] = None) -> dict:
         with self._lock:
@@ -241,16 +243,15 @@ class AuditLogger:
                     continue
                 entry = json.loads(line)
                 
-                # Verify HMAC first if key is present
-                if self._hmac_key and 'signature' in entry:
+                # Verify HMAC first if key is present (current, then legacy)
+                verify_keys = ([self._hmac_key] if self._hmac_key else []) + self._legacy_hmac_keys
+                if verify_keys and 'signature' in entry:
                     stored_sig = entry.pop('signature')
-                    if HMAC_LIB_AVAILABLE:
-                        sig_bytes = hmac_lib.hmac_sha256(list(self._hmac_key), list(entry['entry_hash'].encode()))
-                        expected_sig = bytes(sig_bytes).hex()
-                    else:
-                        expected_sig = hmac.new(self._hmac_key, entry['entry_hash'].encode(), hashlib.sha256).hexdigest()
-                    
-                    if not hmac.compare_digest(stored_sig, expected_sig):
+                    def _sig(k):
+                        if HMAC_LIB_AVAILABLE:
+                            return bytes(hmac_lib.hmac_sha256(list(k), list(entry['entry_hash'].encode()))).hex()
+                        return hmac.new(k, entry['entry_hash'].encode(), hashlib.sha256).hexdigest()
+                    if not any(hmac.compare_digest(stored_sig, _sig(k)) for k in verify_keys):
                         broken.append({'seq': entry['seq'], 'reason': 'hmac_mismatch'})
                 
                 # Verify hash chain
