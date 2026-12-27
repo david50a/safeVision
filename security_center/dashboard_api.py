@@ -147,6 +147,55 @@ USERS = {}
 TOKENS: dict[str, dict] = {}
 START_TIME = time.time()
 
+# One-time tickets for transports that cannot send headers (WebSocket, SSE).
+# {ticket: {user, role, purpose, exp}} — 60 s, single use.
+TICKETS: dict[str, dict] = {}
+_TICKET_LOCK = threading.Lock()
+
+def _make_ticket(user: str, role: str, purpose: str) -> str:
+    ticket = secrets.token_urlsafe(32)
+    with _TICKET_LOCK:
+        now = time.time()
+        for t in [t for t, v in TICKETS.items() if v["exp"] < now]:
+            TICKETS.pop(t, None)
+        TICKETS[ticket] = {"user": user, "role": role,
+                           "purpose": purpose, "exp": now + 60}
+    return ticket
+
+def _redeem_ticket(ticket: str, purpose: str):
+    with _TICKET_LOCK:
+        info = TICKETS.pop(ticket, None)   # single use, even on failure
+    if not info or info["exp"] < time.time() or info["purpose"] != purpose:
+        return None
+    return info
+
+# Login throttling: {key: [failure timestamps]} keyed by (ip, username) and ip
+_LOGIN_FAILS: dict[str, list] = {}
+_LOGIN_LOCK = threading.Lock()
+_LOGIN_MAX_FAILS = 5
+_LOGIN_WINDOW = 300          # 5 min
+_LOGIN_MAX_PER_IP = 20       # across usernames, same window
+
+def _login_blocked(ip: str, username: str) -> bool:
+    now = time.time()
+    with _LOGIN_LOCK:
+        for key, limit in ((f"{ip}|{username}", _LOGIN_MAX_FAILS),
+                           (ip, _LOGIN_MAX_PER_IP)):
+            fails = [t for t in _LOGIN_FAILS.get(key, []) if now - t < _LOGIN_WINDOW]
+            _LOGIN_FAILS[key] = fails
+            if len(fails) >= limit:
+                return True
+    return False
+
+def _login_record(ip: str, username: str, success: bool):
+    with _LOGIN_LOCK:
+        if success:
+            _LOGIN_FAILS.pop(f"{ip}|{username}", None)
+            return
+        now = time.time()
+        for key in (f"{ip}|{username}", ip):
+            _LOGIN_FAILS.setdefault(key, []).append(now)
+
 # Helpers
 
 def _sign(data: str) -> str:
@@ -159,7 +208,7 @@ def _make_token(username: str, role: str) -> str:
     TOKENS[token] = {
         "user": username,
         "role": role,
-        "exp":  time.time() + 8 * 3600,   # 8 h
+        "exp":  time.time() + int(os.getenv("SAFEVISION_TOKEN_TTL", "3600")),  # 1 h default
     }
     return token
 
@@ -171,9 +220,6 @@ def login_required(f):
         token = ""
         if auth.startswith("Bearer "):
             token = auth[7:]
-        else:
-            # Fallback for SSE (EventSource)
-            token = request.args.get("token", "")
 
         if not token:
             return jsonify(error="Missing token"), 401
@@ -186,6 +232,28 @@ def login_required(f):
         g.role = info["role"]
         return f(*a, **kw)
     return wrapper
+
+
+def ticket_required(purpose):
+    def deco(f):
+        @wraps(f)
+        def wrapper(*a, **kw):
+            info = _redeem_ticket(request.args.get("ticket", ""), purpose)
+            if not info:
+                return jsonify(error="Invalid or expired ticket"), 401
+            g.user, g.role = info["user"], info["role"]
+            return f(*a, **kw)
+        return wrapper
+    return deco
+
+
+@app.route("/api/ticket", methods=["POST"])
+@login_required
+def api_ticket():
+    purpose = (request.get_json(silent=True) or {}).get("purpose", "")
+    if purpose not in ("stream", "sse"):
+        return jsonify(error="Unknown ticket purpose"), 400
+    return jsonify(ticket=_make_ticket(g.user, g.role, purpose))
 
 
 def _read_db(collection_name: str, query: dict = {}, limit: int = 0) -> list[dict]:
@@ -211,10 +279,14 @@ def api_login():
     body = request.get_json(force=True, silent=True) or {}
     username = body.get("username", "")
     password = body.get("password", "")
+    ip = request.remote_addr or "unknown"
+    if _login_blocked(ip, username):
+        return jsonify(error="Too many failed attempts, try again later"), 429
     
     if rbac:
         role = rbac.authenticate(username, password)
         if role:
+            _login_record(ip, username, True)
             token = _make_token(username, role)
             return _signed_json({
                 "token": token,
@@ -225,7 +297,9 @@ def api_login():
     # Fallback/Legacy
     user = USERS.get(username)
     if not user or not check_password_hash(user["password"], password):
+        _login_record(ip, username, False)
         return jsonify(error="Invalid credentials"), 401
+    _login_record(ip, username, True)
     token = _make_token(username, user["role"])
     return _signed_json({
         "token": token,
@@ -249,31 +323,24 @@ def api_stream_key():
 # Live Stream WebSocket
 @sock.route('/api/stream/<camera_id>')
 def stream_socket(ws, camera_id):
-    print(f"DEBUG stream_socket: client attempting to connect for {camera_id}")
-    token = request.args.get("token")
-    if not token or token not in TOKENS or TOKENS[token]["exp"] < time.time():
-        print(f"DEBUG stream_socket: unauthorized for token {token}")
+    info = _redeem_ticket(request.args.get("ticket", ""), "stream")
+    if not info:
         ws.send(json.dumps({"error": "Unauthorized"}))
         ws.close()
         return
 
-    print(f"DEBUG stream_socket: connection authorized for {camera_id}")
+    deadline = time.time() + int(os.getenv("SAFEVISION_TOKEN_TTL", "3600"))
     last_sent = None
-    sent_count = 0
     try:
-        while True:
+        while time.time() < deadline:
             frame = LATEST_FRAMES.get(camera_id)
             if frame and frame != last_sent:
                 ws.send(frame)
                 last_sent = frame
-                sent_count += 1
-                if sent_count % 20 == 0:
-                    print(f"DEBUG stream_socket: sent {sent_count} frames to {camera_id}")
             time.sleep(0.01)
-    except Exception as e:
-        print(f"DEBUG stream_socket: connection error {e}")
+    except Exception:
+        pass
     finally:
-        print(f"DEBUG stream_socket: connection closed")
         ws.close()
 
 @app.route("/api/internal/stream", methods=["POST"])
@@ -331,7 +398,7 @@ def api_alerts():
 
 
 @app.route("/api/alerts/realtime")
-@login_required
+@ticket_required("sse")
 def api_alerts_realtime():
     """SSE stream polls MongoDB for new entries."""
     def generate():
@@ -387,7 +454,7 @@ def api_guard_audit():
     return _signed_json({"audit": events, "total": len(events)})
 
 @app.route("/api/guard/realtime")
-@login_required
+@ticket_required("sse")
 def api_guard_realtime():
     """SSE stream – tails server_audit.jsonl for new protection events."""
     path = DATA_DIR / "server_audit.jsonl"
@@ -504,7 +571,7 @@ def api_alarms_stats():
 
 
 @app.route("/api/alarms/realtime")
-@login_required
+@ticket_required("sse")
 def api_alarms_realtime():
     """SSE stream — tails alarms.jsonl for new alarm events."""
     path = Path(ALARM_LOG)

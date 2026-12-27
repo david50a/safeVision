@@ -16,6 +16,7 @@ const App = (() => {
     let _hmacKeyStr = null;
     let streamWs = null;
     let streamCryptoKey = null;
+    let sseListenersBound = false;
 
     // Helper to convert hex string to Uint8Array
     function hexToBytes(hex) {
@@ -63,6 +64,15 @@ const App = (() => {
         }
         return text ? JSON.parse(text) : {};
     }
+
+    /* One-time tickets for transports that cannot send headers (WS, SSE) */
+    async function mintTicket(purpose) {
+        const data = await api("/api/ticket", {
+            method: "POST", body: JSON.stringify({ purpose })
+        });
+        return data.ticket;
+    }
+    window._svMintTicket = mintTicket;
 
     /* 
        AUTH
@@ -258,9 +268,11 @@ const App = (() => {
     /* 
        LIVE ALERTS (SSE)
         */
-    function startSSE() {
+    async function startSSE() {
         if (sse) sse.close();
-        sse = new EventSource(`/api/alerts/realtime?token=${token}`);
+        let ticket;
+        try { ticket = await mintTicket("sse"); } catch (e) { return; }
+        sse = new EventSource(`/api/alerts/realtime?ticket=${encodeURIComponent(ticket)}`);
         sse.onmessage = (e) => {
             try {
                 const alert = JSON.parse(e.data);
@@ -277,16 +289,21 @@ const App = (() => {
         sse.onerror = () => {
             const dot = $(".dot");
             if (dot) { dot.className = "dot dot-red"; }
+            sse.close();
+            if (token) setTimeout(startSSE, 3000);
         };
 
-        // Filter change
-        $("#filter-risk").addEventListener("change", renderFilteredAlerts);
-        $("#btn-clear-alerts").addEventListener("click", () => {
-            liveAlerts = [];
-            const badge = $("#alert-badge");
-            if (badge) badge.textContent = "0";
-            renderFilteredAlerts();
-        });
+        // Filter change (bind once; startSSE re-runs on reconnect)
+        if (!sseListenersBound) {
+            sseListenersBound = true;
+            $("#filter-risk").addEventListener("change", renderFilteredAlerts);
+            $("#btn-clear-alerts").addEventListener("click", () => {
+                liveAlerts = [];
+                const badge = $("#alert-badge");
+                if (badge) badge.textContent = "0";
+                renderFilteredAlerts();
+            });
+        }
     }
 
     function renderFilteredAlerts() {
@@ -436,9 +453,11 @@ const App = (() => {
         }
     }
 
-    function startGuardSSE() {
+    async function startGuardSSE() {
         if (guardSse) guardSse.close();
-        guardSse = new EventSource(`/api/guard/realtime?token=${token}`);
+        let ticket;
+        try { ticket = await mintTicket("sse"); } catch (e) { return; }
+        guardSse = new EventSource(`/api/guard/realtime?ticket=${encodeURIComponent(ticket)}`);
         guardSse.onmessage = (e) => {
             try {
                 const event = JSON.parse(e.data);
@@ -446,6 +465,10 @@ const App = (() => {
                 if (guardAlerts.length > 100) guardAlerts.length = 100;
                 renderGuardAlerts();
             } catch (err) { }
+        };
+        guardSse.onerror = () => {
+            guardSse.close();
+            if (token) setTimeout(startGuardSSE, 3000);
         };
     }
 
@@ -714,9 +737,11 @@ const App = (() => {
         }).join("");
     }
 
-    function startAlarmSSE() {
+    async function startAlarmSSE() {
         if (alarmSse) alarmSse.close();
-        alarmSse = new EventSource(`/api/alarms/realtime?token=${token}`);
+        let ticket;
+        try { ticket = await mintTicket("sse"); } catch (e) { return; }
+        alarmSse = new EventSource(`/api/alarms/realtime?ticket=${encodeURIComponent(ticket)}`);
         alarmSse.onmessage = (e) => {
             try {
                 const alarm = JSON.parse(e.data);
@@ -735,6 +760,10 @@ const App = (() => {
                 showToast(alarm);
                 playAlarmSound(alarm.severity === "CRITICAL");
             } catch (_) { }
+        };
+        alarmSse.onerror = () => {
+            alarmSse.close();
+            if (token) setTimeout(startAlarmSSE, 3000);
         };
     }
 
@@ -1532,16 +1561,22 @@ Object.assign(App, (() => {
         return `/api/reports/violence/${format}${qs}`;
     }
 
-    function downloadFile(url) {
-        // Attach token as query param for file downloads (no header support)
-        const sep = url.includes("?") ? "&" : "?";
+    async function downloadFile(url) {
         const tok = window._svToken || "";
+        const res = await fetch(url, { headers: { "Authorization": `Bearer ${tok}` } });
+        if (!res.ok) { alert("Download failed"); return; }
+        const blob = await res.blob();
+        let filename = url.split("/").pop().split("?")[0] || "export";
+        const disposition = res.headers.get("Content-Disposition") || "";
+        const match = disposition.match(/filename="?([^";]+)"?/);
+        if (match) filename = match[1];
         const a = document.createElement("a");
-        a.href = url + sep + "token=" + encodeURIComponent(tok);
-        a.target = "_blank";
+        a.href = URL.createObjectURL(blob);
+        a.download = filename;
         document.body.appendChild(a);
         a.click();
         document.body.removeChild(a);
+        URL.revokeObjectURL(a.href);
     }
 
     //  Init 
@@ -1611,7 +1646,8 @@ Object.assign(App, (() => {
 
             // 2. Open WebSocket
             const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-            const wsUrl = `${proto}//${window.location.host}/api/stream/${cameraId}?token=${window._svToken}`;
+            const ticket = await window._svMintTicket("stream");
+            const wsUrl = `${proto}//${window.location.host}/api/stream/${cameraId}?ticket=${encodeURIComponent(ticket)}`;
 
             streamWs = new WebSocket(wsUrl);
             streamWs.binaryType = "arraybuffer";
